@@ -18,6 +18,46 @@ Features:
 * [x] File transfer
 * [ ] Video streaming
 
+## What this is
+
+This is a **library** implementing the SPICE protocol in Go, not a ready-to-use
+viewer: there is no `main` package at the root. You build your own client (GUI,
+headless tool, web bridge, ...) by implementing the two interfaces described
+below. A complete, runnable example lives in
+[`examples/screenshot`](examples/screenshot/main.go).
+
+## Building
+
+Requires Go and, because audio playback/recording use cgo, the PortAudio and
+Opus development libraries:
+
+* Debian/Ubuntu: `apt install build-essential pkg-config portaudio19-dev libopus-dev libopusfile-dev`
+* Fedora: `dnf install gcc pkgconf portaudio-devel opus-devel opusfile-devel`
+* macOS (Homebrew): `brew install pkg-config portaudio opus opusfile`
+* Windows: use MSYS2/MinGW-w64 and install `mingw-w64-x86_64-portaudio`,
+  `mingw-w64-x86_64-opus` and `mingw-w64-x86_64-opusfile`, with `CGO_ENABLED=1`.
+
+Then, in your own module:
+
+```sh
+go get github.com/Shells-com/spice
+```
+
+## Quick Start
+
+Start a VM with SPICE enabled, for example with QEMU:
+
+```sh
+qemu-system-x86_64 -m 2G -vga qxl -spice port=5900,disable-ticketing=on ...
+```
+
+Then run the bundled example, which connects, waits for the screen to settle
+and saves it as a PNG:
+
+```sh
+go run ./examples/screenshot -addr 127.0.0.1:5900 -out screen.png
+```
+
 ## Getting Started
 
 To connect to a SPICE host, you need to implement two interfaces:
@@ -227,7 +267,7 @@ func (d *MinimalDriver) ClipboardRelease(selection spice.SpiceClipboardSelection
 }
 ```
 
-For a complete GUI implementation, see the [spicefyne](../spicefyne) package which provides a full-featured driver using the Fyne UI toolkit.
+For a complete, runnable headless driver, see [`examples/screenshot`](examples/screenshot/main.go).
 
 ## Usage Examples
 
@@ -239,34 +279,31 @@ Once connected, you can send keyboard events through the inputs channel:
 // After connection, the driver's SetEventsTarget will be called with the inputs channel
 // Store it in your driver implementation, then use it to send events
 
-// Send a key press
-inputs.KeyDown(spice.KEY_A)
+// Keys are sent as PC/XT (set 1) scancodes. OnKeyUp sets the release bit itself,
+// so pass the same make code to both calls.
+inputs.OnKeyDown([]byte{0x1e}) // "A" pressed
+inputs.OnKeyUp([]byte{0x1e})   // "A" released
 
-// Send a key release
-inputs.KeyUp(spice.KEY_A)
-
-// Type a character
-inputs.KeyPress(spice.KEY_H)  // Press and release
+// Extended keys use the 0xE0 prefix, e.g. Right Arrow:
+inputs.OnKeyDown([]byte{0xe0, 0x4d})
+inputs.OnKeyUp([]byte{0xe0, 0x4d})
 ```
 
 ### Sending Mouse Input
 
 ```go
-// Move mouse to absolute position
-inputs.MouseMove(100, 200)
+// The client requests SPICE "client" mouse mode, so positions are absolute
+// coordinates on the guest display.
+inputs.MousePosition(100, 200)
 
-// Mouse button press
-inputs.MouseDown(spice.MOUSE_BUTTON_LEFT)
+// Buttons use SPICE button numbers: 1 = left, 2 = middle, 3 = right,
+// 4 = wheel up, 5 = wheel down.
+inputs.MouseDown(1, 100, 200) // left press
+inputs.MouseUp(1, 100, 200)   // left release
 
-// Mouse button release
-inputs.MouseUp(spice.MOUSE_BUTTON_LEFT)
-
-// Mouse click (press and release)
-inputs.MouseClick(spice.MOUSE_BUTTON_LEFT)
-
-// Mouse wheel scroll
-inputs.MouseScroll(0, -1)  // Scroll up
-inputs.MouseScroll(0, 1)   // Scroll down
+// Wheel scroll is a press/release of button 4 (up) or 5 (down)
+inputs.MouseDown(4, 100, 200)
+inputs.MouseUp(4, 100, 200)
 ```
 
 ### Audio Playback
@@ -281,30 +318,17 @@ if err != nil {
 
 // Audio is automatically streamed to the system audio output
 // The client handles all audio decoding and playback internally
+
+client.SetMute(true)  // or client.ToggleMute(); client.GetMute()
 ```
 
 ### Audio Recording
 
-To capture audio from the client and send it to the server:
-
-```go
-// Get the audio recording interface
-recorder := client.GetAudioRecorder()
-if recorder != nil {
-    // Start recording with specific audio format
-    err := recorder.Start(spice.AUDIO_FMT_S16, 2, 44100)
-    if err != nil {
-        log.Printf("Failed to start recording: %v", err)
-    }
-
-    // Send audio data
-    audioData := []int16{ /* PCM audio samples */ }
-    recorder.SendSamples(audioData)
-
-    // Stop recording
-    recorder.Stop()
-}
-```
+There is no explicit recording API: if the server offers a record channel,
+the client connects to it automatically. When the guest starts capturing
+audio, the client opens the system's default input device through PortAudio,
+encodes it (Opus when supported, raw PCM otherwise) and streams it to the
+server until the guest stops recording.
 
 ### Clipboard Operations
 
@@ -322,7 +346,7 @@ func (d *MyDriver) ClipboardGrabbed(selection spice.SpiceClipboardSelection,
 func (d *MyDriver) ClipboardFetch(selection spice.SpiceClipboardSelection,
     clType spice.SpiceClipboardFormat) ([]byte, error) {
     // Server is requesting clipboard data from the client
-    if clType == spice.SPICE_CLIPBOARD_FORMAT_TEXT {
+    if clType == spice.VD_AGENT_CLIPBOARD_UTF8_TEXT {
         return []byte("clipboard text content"), nil
     }
     return nil, fmt.Errorf("unsupported clipboard format")
@@ -332,11 +356,18 @@ func (d *MyDriver) ClipboardRelease(selection spice.SpiceClipboardSelection) {
     // Server has released the clipboard
 }
 
-// To grab clipboard from client side:
-// Use the main channel to announce clipboard grab
-main.GrabClipboard(spice.SPICE_CLIPBOARD_SELECTION_CLIPBOARD,
-    []spice.SpiceClipboardFormat{spice.SPICE_CLIPBOARD_FORMAT_TEXT})
+// To grab clipboard from client side (the ChMain is passed to SetMainTarget):
+// announce that the client clipboard holds text. The guest will then call
+// ClipboardFetch when it wants the data.
+main.SendGrabClipboard(spice.VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD,
+    []spice.SpiceClipboardFormat{spice.VD_AGENT_CLIPBOARD_UTF8_TEXT})
+
+// To read the guest clipboard (typically after ClipboardGrabbed):
+data, err := main.RequestClipboard(spice.VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD,
+    spice.VD_AGENT_CLIPBOARD_UTF8_TEXT)
 ```
+
+Clipboard support requires `spice-vdagent` running in the guest.
 
 ## File Transfer Example
 
@@ -456,12 +487,6 @@ if fileTransfer := client.GetFileTransfer(); fileTransfer != nil {
     log.Println("File transfer not supported by this server")
 }
 
-// Check audio recording support
-if recorder := client.GetAudioRecorder(); recorder != nil {
-    // Audio recording is available
-} else {
-    log.Println("Audio recording not supported by this server")
-}
 ```
 
 ## License
